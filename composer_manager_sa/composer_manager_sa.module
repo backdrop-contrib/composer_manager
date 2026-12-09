@@ -16,11 +16,85 @@ function composer_manager_sa_composer_dependencies_install() {
 
 /**
  * Implements hook_cron().
+ *
+ * @see update_cron()
  */
 function composer_manager_sa_cron() {
-  // If the data is still in the cache, this will not do anything beyond a
-  // cache_get() call.
-  composer_manager_sa_vulnerabilities(composer_manager_lock_file());
+  // Check to see if we are running a test before checking for updates.
+  if (!_update_checking_enabled()) {
+    return;
+  }
+
+  // An update interval of 0 means manual checking only.
+  $config = config('update.settings');
+  $frequency = $config->get('update_interval_days');
+  if ($frequency == 0) {
+    return;
+  }
+
+  $interval = 60 * 60 * 24 * $frequency;
+  if ((REQUEST_TIME - state_get('composer_manager_sa_last_check', 0)) > $interval) {
+    state_set('composer_manager_sa_last_check', REQUEST_TIME);
+    // If the data is still in the cache, this will not do anything beyond a
+    // cache_get() call.
+    $vulnerabilities = composer_manager_sa_vulnerabilities(composer_manager_lock_file());
+  }
+  if (!empty($vulnerabilities) && (REQUEST_TIME - state_get('composer_manager_sa_last_email_notification', 0)) > $interval) {
+    if ($config->get('update_threshold') != 'none') {
+      // Send an email to the configured addresses.
+      $notify_list = $config->get('update_emails');
+      if (!empty($notify_list)) {
+        $default_language = language_default();
+        $formatted = composer_manager_sa_formatted(composer_manager_lock_file(), $vulnerabilities);
+        $description = filter_xss($formatted);
+        foreach ($notify_list as $target) {
+          if ($target_user = user_load_by_mail($target)) {
+            $target_language = user_preferred_language($target_user);
+          }
+          else {
+            $target_language = $default_language;
+          }
+          $params['description'] = $description;
+          $message = backdrop_mail('composer_manager_sa', 'composer_manager_sa_notify', $target, $target_language, $params);
+          // Track when the last mail was successfully sent to avoid sending
+          // too many emails.
+          if ($message['result']) {
+            state_set('composer_manager_sa_last_email_notification', REQUEST_TIME);
+          }
+        }
+      }
+
+    }
+  }
+}
+
+/**
+ * Implements hook_mail().
+ *
+ * Constructs the email notification message when vendor libraries in the site
+ * are out of date.
+ *
+ * @param $key
+ *   Unique key to indicate what message to build, always
+ *   'composer_manager_sa_notify'.
+ * @param $message
+ *   Reference to the message array being built.
+ * @param $params
+ *   Array of parameters to pass to the email message.
+ *
+ * @see backdrop_mail()
+ * @see update_mail()
+ */
+function composer_manager_sa_mail($key, &$message, $params) {
+  if (!empty($params['description']) && config_get('update.settings', 'update_threshold') != 'none') {
+    $language = $message['language'];
+    $langcode = $language->langcode;
+    $site_name_localized = config_get_translated('system.core', 'site_name', array(), array('langcode' => $langcode));
+    $message['subject'] .= t('New Composer library security update(s) available for !site_name', array('!site_name' => $site_name_localized), array('langcode' => $langcode));
+
+    $message['body'][] = t('The following security updates are available for your Composer libraries:', array(), array('langcode' => $langcode));
+    $message['body'][] = $params['description'];
+  }
 }
 
 /**
@@ -190,7 +264,9 @@ function composer_manager_sa_vulnerabilities($lock_file, $force_refresh = FALSE)
       }
     }
     $cid = composer_manager_sa_cache_cid($lock_file);
-    $expire = REQUEST_TIME + 3600;
+    // Expire time is an hour (or based on cron frequency if that is longer than
+    // an hour).
+    $expire = max(REQUEST_TIME + 3600, REQUEST_TIME + config('system.core')->get('cron_safe_threshold'));
     cache_set($cid, $vulnerabilities, 'cache', $expire);
     if (!empty($vulnerabilities)) {
       $vulnerabilities_static = $vulnerabilities;
